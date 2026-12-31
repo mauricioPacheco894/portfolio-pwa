@@ -7,10 +7,11 @@
  * Handles USD/MXN conversion for display and consolidates holdings for charts.
  */
 
-import { ChevronDown, ChevronLeft, ChevronUp,Eye, EyeOff } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronUp, Eye, EyeOff } from 'lucide-react';
 import Link from 'next/link';
-import { useEffect,useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { usePortfolioCalculations } from '@/hooks/usePortfolioCalculations';
 import { AssetPosition, TickerHistory } from '@/types/portfolio';
 import { Database } from '@/types/supabase';
@@ -21,7 +22,7 @@ import { HistoryDataPoint } from '@/utils/timeWeightedReturn';
 import AddTransactionForm from './AddTransactionForm';
 import { Header } from './Header';
 import PaginationControls from './PaginationControls';
-import PerformanceChart from './PerformanceChart';
+import PerformanceChart, { type IntradayPoint } from './PerformanceChart';
 import PortfolioActions from './PortfolioActions';
 import PortfolioChartModal from './PortfolioChartModal';
 import PortfolioHeaderStats from './PortfolioHeaderStats';
@@ -31,6 +32,8 @@ import TransactionsTable from './TransactionsTable';
 
 type Transaction = Database['public']['Tables']['transactions']['Row'];
 type Portfolio = Database['public']['Tables']['portfolios']['Row'];
+
+const EMPTY_INTRADAY: IntradayPoint[] = [];
 
 interface PortfolioDashboardProps {
   portfolio: Portfolio;
@@ -68,11 +71,20 @@ export default function PortfolioDashboard({
 }: PortfolioDashboardProps) {
   const [currency, setCurrency] = useState<'USD' | 'MXN'>('MXN');
   const [showValues, setShowValues] = useState(true);
-  const [intradayData, setIntradayData] = useState<any[] | null>(null);
+  const [intradayData, setIntradayData] = useState<IntradayPoint[] | null>(null);
   const [isLoadingIntraday, setIsLoadingIntraday] = useState(true);
   // Monto de aporte para el modo "Aportar Dinero" (vive aquí para que el
   // hook calcule las propuestas de depósito con la meta guardada).
   const [depositAmount, setDepositAmount] = useState<string>('5000');
+
+  const liveValues = useMemo(() => {
+    if (!intradayData || intradayData.length === 0) return null;
+    const lastTick = intradayData[intradayData.length - 1];
+    return {
+      valueUSD: lastTick.valueUSD,
+      valueMXN: lastTick.valueMXN,
+    };
+  }, [intradayData]);
 
   // Use the custom hook to calculate all totals
   const {
@@ -80,9 +92,6 @@ export default function PortfolioDashboard({
     totalValue: dbTotalValue,
     totalInvested: dbTotalInvested,
     realizedPL,
-    unrealizedPL: dbUnrealizedPL,
-    totalProfit: dbTotalProfit,
-    percentage: dbPercentage,
     consolidatedAssetsForChart,
     consolidatedPositions,
     strategySuggestions,
@@ -90,18 +99,19 @@ export default function PortfolioDashboard({
     rebalanceProposals,
     otherPnL,
     monthlyReturn,
-    ytdReturn
+    ytdReturn,
   } = usePortfolioCalculations(
-    holdings, 
-    portfolio, 
-    currency, 
-    usdMxnRate, 
+    holdings,
+    portfolio,
+    currency,
+    usdMxnRate,
     totalRealizedPnlUSD,
     totalRealizedPnlMXN,
     historyData,
     depositAmount,
     frozenInvestedMXN,
     frozenInvestedUSD,
+    liveValues,
   );
 
   // Sync with live intraday data if available (most recent Yahoo Finance 15m tick).
@@ -111,9 +121,8 @@ export default function PortfolioDashboard({
   let totalValue = dbTotalValue;
   const totalInvested = dbTotalInvested;
 
-  if (intradayData && intradayData.length > 0) {
-    const lastTick = intradayData[intradayData.length - 1];
-    totalValue = currency === 'USD' ? lastTick.valueUSD : lastTick.valueMXN;
+  if (liveValues) {
+    totalValue = currency === 'USD' ? liveValues.valueUSD : liveValues.valueMXN;
   }
 
   const totalProfit = totalValue - totalInvested;
@@ -123,27 +132,30 @@ export default function PortfolioDashboard({
   useEffect(() => {
     let isMounted = true;
     getPortfolioIntraday(portfolio.id)
-      .then(data => {
+      .then((data) => {
         if (isMounted) {
           setIntradayData(data);
           setIsLoadingIntraday(false);
         }
       })
       .catch((err) => {
-        // Sin intradía seguimos con los totales de la BD; sin este catch el
-        // estado quedaba en cargando para siempre y la gráfica no avanzaba.
+        // Sin intradía seguimos con los totales de la BD; limpiar a arreglo vacío
+        // evita dejar intradayData en null permanentemente.
         console.error('[intraday] Error al cargar datos intradía:', err);
         if (isMounted) {
+          setIntradayData([]);
           setIsLoadingIntraday(false);
         }
       });
-    return () => { isMounted = false; };
+    return () => {
+      isMounted = false;
+    };
   }, [portfolio.id]);
 
   useEffect(() => {
     const saved = localStorage.getItem('portfolio_currency');
-    if (saved === 'MXN') {
-      setCurrency('MXN');
+    if (saved === 'USD' || saved === 'MXN') {
+      setCurrency(saved);
     }
     const savedVis = localStorage.getItem('portfolio_visibility');
     if (savedVis === 'hidden') {
@@ -261,15 +273,32 @@ export default function PortfolioDashboard({
           </div>
 
         <section className="mb-6">
-          <PerformanceChart 
-            currentValue={totalValue} 
-            totalInvested={totalInvested}
-            currency={currency} 
-            showValues={showValues} 
-            historyData={historyData}
-            intradayData={intradayData || undefined}
-            isLoadingIntraday={isLoadingIntraday}
-          />
+          <ErrorBoundary
+            fallback={
+              <div className="w-full bg-card rounded-xl border border-border shadow-sm p-6 mb-6 flex flex-col items-center justify-center text-center gap-3">
+                <p className="text-sm text-muted-foreground">
+                  No se pudo renderizar la gráfica de rendimiento.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="rounded-lg bg-primary px-4 py-1.5 text-sm font-medium text-primary-foreground hover:opacity-90 transition-opacity"
+                >
+                  Recargar página
+                </button>
+              </div>
+            }
+          >
+            <PerformanceChart
+              currentValue={totalValue}
+              totalInvested={totalInvested}
+              currency={currency}
+              showValues={showValues}
+              historyData={historyData}
+              intradayData={intradayData ?? EMPTY_INTRADAY}
+              isLoadingIntraday={isLoadingIntraday}
+            />
+          </ErrorBoundary>
         </section>
 
         <section className="mb-6">
@@ -283,13 +312,14 @@ export default function PortfolioDashboard({
             availableTickers={uniqueTickers}
             totalValue={totalValue}
             exchangeRate={exchangeRate}
+            currency={currency}
             depositAmount={depositAmount}
             onDepositAmountChange={setDepositAmount}
             tickerHistory={tickerHistory}
             showValues={showValues}
             headerAction={
               <PortfolioChartModal
-                holdings={consolidatedAssetsForChart as any}
+                holdings={consolidatedAssetsForChart}
                 targetAllocation={portfolio.target_allocation || undefined}
                 totalValue={totalValue}
               />

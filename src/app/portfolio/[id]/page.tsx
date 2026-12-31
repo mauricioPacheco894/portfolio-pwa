@@ -15,7 +15,11 @@ import PortfolioDashboard from '@/app/components/PortfolioDashboard';
 import { createClient } from '@/lib/supabaseServer';
 import { AssetPosition, TickerHistory } from '@/types/portfolio';
 import { Database } from '@/types/supabase';
-import { calculateFrozenInvested } from '@/utils/frozenInvested';
+import {
+  applyFrozenInvestedToHistory,
+  calculateFrozenInvested,
+  calculatePositionCostAndRealized,
+} from '@/utils/frozenInvested';
 import { getPortfolioHistory } from '@/utils/historyCalculations';
 import { reconcilePositions, SplitEvent } from '@/utils/reconciliation';
 import { buildTickerHistoryMap } from '@/utils/tickerHistory';
@@ -87,27 +91,74 @@ type Props = {
   searchParams: Promise<{ [key: string]: string | string[] | undefined }>;
 };
 
+const PAGE_SIZE_ALL = 1000;
+
 /**
- * All the portfolio's transactions (unpaginated), only to build the
- * per-asset summarized history of the desktop expanded detail.
- * About 216 rows; the page's Transactions History keeps using the
- * paginated version above.
+ * All the portfolio's transactions (paginated in batches of 1000 to avoid
+ * PostgREST's default row cap). Used for frozen invested, historical FX cost
+ * basis, realized P&L, reconciliation, and per-asset expanded history.
  */
 async function getAllTransactions(portfolioId: string) {
   const supabase = await createClient();
-  const { data, error } = await supabase
-    .from('transactions')
-    .select('*')
-    .eq('portfolio_id', portfolioId)
-    .order('date', { ascending: false })
-    .order('id', { ascending: false });
+  const rows: Transaction[] = [];
+  let from = 0;
 
-  if (error) {
-    console.error('Error fetching all transactions', error);
-    return [] as Transaction[];
+  while (true) {
+    const { data, error } = await supabase
+      .from('transactions')
+      .select('*')
+      .eq('portfolio_id', portfolioId)
+      .order('date', { ascending: false })
+      .order('id', { ascending: false })
+      .range(from, from + PAGE_SIZE_ALL - 1);
+
+    if (error) {
+      console.error('Error fetching all transactions', error);
+      return rows;
+    }
+
+    const batch = (data as Transaction[]) || [];
+    rows.push(...batch);
+    if (batch.length < PAGE_SIZE_ALL) break;
+    from += PAGE_SIZE_ALL;
   }
 
-  return (data as Transaction[]) || [];
+  return rows;
+}
+
+/**
+ * All daily USD-MXN closes (paginated in batches of 1000 so recent FX rates
+ * are never truncated once history exceeds 1,000 rows).
+ */
+async function getAllUsdMxnCloses(): Promise<{
+  data: { date: string; close_price: number }[];
+  error: { message: string } | null;
+}> {
+  const supabase = await createClient();
+  const rows: { date: string; close_price: number }[] = [];
+  let from = 0;
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('historical_prices')
+      .select('date, close_price')
+      .eq('ticker', 'USD-MXN')
+      .order('date', { ascending: true })
+      .order('id', { ascending: true })
+      .range(from, from + PAGE_SIZE_ALL - 1);
+
+    if (error) {
+      console.error('Error fetching USD-MXN historical closes:', error.message);
+      return { data: [], error };
+    }
+
+    const batch = (data as { date: string; close_price: number }[]) || [];
+    rows.push(...batch);
+    if (batch.length < PAGE_SIZE_ALL) break;
+    from += PAGE_SIZE_ALL;
+  }
+
+  return { data: rows, error: null };
 }
 
 export default async function Page({ params, searchParams }: Props) {
@@ -151,7 +202,7 @@ export default async function Page({ params, searchParams }: Props) {
     supabase.from('asset_prices').select('ticker, currency'),
     // Daily USD-MXN closes, to price MXN trades in USD and to fill in
     // USD trades whose stored fx_rate is missing (old rows stored as 1).
-    supabase.from('historical_prices').select('date, close_price').eq('ticker', 'USD-MXN').order('date', { ascending: true }),
+    getAllUsdMxnCloses(),
   ]);
 
   const { data: transactions, count: totalCount } = paginatedResult;
@@ -159,8 +210,20 @@ export default async function Page({ params, searchParams }: Props) {
   const usdMxnRate = rateResult.data?.price || 20.0;
   const pnlValues = pnlResult.data || [];
 
+  // Split events for the reconciliation and split-aware cost basis (empty when
+  // the migration has not been applied yet; the query then fails and runs with no splits).
+  const splits: SplitEvent[] = splitsResult.error
+    ? []
+    : ((splitsResult.data ?? []) as SplitEvent[]);
+  if (splitsResult.error) {
+    console.error(
+      '[splits] Could not load split events (migration may not be applied yet):',
+      splitsResult.error.message
+    );
+  }
+
   // Frozen net-cash-flow invested: the money actually put in, converted
-  // once at each transaction's FX rate. Unlike the history series (which
+  // once at each transaction's FX rate. Unlike the raw history RPC (which
   // revalues invested at each day's rate) and the intraday ticks (which
   // revalue it at the live rate), this only changes when the user trades.
   // On any fetch failure the dashboard falls back to the previous logic.
@@ -176,8 +239,12 @@ export default async function Page({ params, searchParams }: Props) {
       close: Number(row.close_price),
     }),
   );
+
   let frozenInvestedMXN: number | null = null;
   let frozenInvestedUSD: number | null = null;
+  let effectiveHistoryData = historyData;
+  let costAndRealized: ReturnType<typeof calculatePositionCostAndRealized> | null = null;
+
   if (!currenciesResult.error && !fxClosesResult.error) {
     const frozen = calculateFrozenInvested(
       allTransactions,
@@ -187,6 +254,22 @@ export default async function Page({ params, searchParams }: Props) {
     );
     frozenInvestedMXN = frozen.frozenInvestedMXN;
     frozenInvestedUSD = frozen.frozenInvestedUSD;
+
+    effectiveHistoryData = applyFrozenInvestedToHistory(
+      historyData,
+      allTransactions,
+      currencyByTicker,
+      usdMxnCloses,
+      usdMxnRate,
+    );
+
+    costAndRealized = calculatePositionCostAndRealized(
+      allTransactions,
+      currencyByTicker,
+      usdMxnCloses,
+      usdMxnRate,
+      splits,
+    );
   }
 
   // Per-asset summarized history (desktop expanded detail): built from
@@ -214,8 +297,17 @@ export default async function Page({ params, searchParams }: Props) {
     pnlMap.set(p.ticker, p.realized_pnl);
     const isMxn = p.currency === 'MXN';
     totalRealizedPnlUSD += isMxn ? p.realized_pnl / usdMxnRate : p.realized_pnl;
-    totalRealizedPnlMXN += isMxn ? p.realized_pnl : (Number(p.realized_pnl_mxn) ?? p.realized_pnl * usdMxnRate);
+    totalRealizedPnlMXN += isMxn
+      ? p.realized_pnl
+      : p.realized_pnl_mxn != null
+        ? Number(p.realized_pnl_mxn)
+        : p.realized_pnl * usdMxnRate;
   });
+
+  if (costAndRealized) {
+    totalRealizedPnlUSD = costAndRealized.totalRealizedUSD;
+    totalRealizedPnlMXN = costAndRealized.totalRealizedMXN;
+  }
 
   // Transform RPC positions to AssetPosition format
   const holdings: AssetPosition[] = positions.map(
@@ -231,12 +323,18 @@ export default async function Page({ params, searchParams }: Props) {
       }
 
       const realizedPL = pnlMap.get(pos.ticker) || 0;
+      const tickerCost = costAndRealized?.costBasisByTicker.get(pos.ticker);
 
-      // Normalize all values to USD base
+      // Normalize all values to USD base using frozen historical FX cost when available
       const marketValueGlobal = (pos.current_value || 0) / exchangeRate;
-      const totalInvestedGlobal = pos.total_invested / exchangeRate;
+      const totalInvestedGlobal =
+        tickerCost != null
+          ? tickerCost.costUSD
+          : pos.total_invested / exchangeRate;
       const realizedPLGlobal = realizedPL / exchangeRate;
       const plDollarsGlobal = marketValueGlobal - totalInvestedGlobal;
+      const totalInvestedMxn =
+        tickerCost != null ? tickerCost.costMXN : Number(pos.total_invested_mxn);
 
       return {
         ticker: pos.ticker,
@@ -256,25 +354,13 @@ export default async function Page({ params, searchParams }: Props) {
         marketValueGlobal,
         totalInvestedGlobal,
         plDollarsGlobal,
-        totalInvestedMxn: Number(pos.total_invested_mxn),
+        totalInvestedMxn,
       } as AssetPosition;
     }
   );
 
   const uniqueTickers = Array.from(new Set(holdings.map((h) => h.ticker)));
   const totalPages = Math.ceil(totalCount / pageSize);
-
-  // Split events for the reconciliation (empty when the migration has not
-  // been applied yet; the query then fails and the check runs with no splits).
-  const splits: SplitEvent[] = splitsResult.error
-    ? []
-    : ((splitsResult.data ?? []) as SplitEvent[]);
-  if (splitsResult.error) {
-    console.error(
-      '[splits] Could not load split events (migration may not be applied yet):',
-      splitsResult.error.message
-    );
-  }
 
   // Independent reconciliation: the net shares from the raw transactions
   // must match the positions the RPC reports. If they differ, the RPC (or
@@ -292,7 +378,7 @@ export default async function Page({ params, searchParams }: Props) {
     );
   }
 
-  // Calculate real Monthly and YTD returns from historyData
+  // Calculate real Monthly and YTD returns from frozen historyData
   return (
     <PortfolioDashboard
       portfolio={portfolio}
@@ -304,7 +390,7 @@ export default async function Page({ params, searchParams }: Props) {
       totalRealizedPnlMXN={totalRealizedPnlMXN}
       tickerHistory={tickerHistory}
       pagination={{ page, totalPages }}
-      historyData={historyData}
+      historyData={effectiveHistoryData}
       reconciliationMismatches={reconciliationMismatches}
       frozenInvestedMXN={frozenInvestedMXN}
       frozenInvestedUSD={frozenInvestedUSD}

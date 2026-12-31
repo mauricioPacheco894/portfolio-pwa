@@ -37,7 +37,7 @@ export interface AssetPosition {
 }
 
 /** Posición consolidada por ticker normalizado (p. ej. NU + NUN:BMV → NU).
- * Valores en USD base; la UI los convierte a la moneda seleccionada. */
+ * Incluye base USD y costo/G-P en MXN con tipo de cambio histórico. */
 export interface ConsolidatedPosition {
   ticker: string;
   /** Cantidad total sumada entre las piernas (mismo activo subyacente). */
@@ -48,6 +48,10 @@ export interface ConsolidatedPosition {
   totalInvestedUSD: number;
   /** Ganancia/pérdida no realizada en USD. */
   plUSD: number;
+  /** Costo total invertido en MXN con tipo de cambio histórico por operación. */
+  totalInvestedMXN: number;
+  /** Ganancia/pérdida no realizada en MXN con tipo de cambio histórico. */
+  plMXN: number;
   /** Cantidad negativa = se vendió más de lo comprado (sobreventa). */
   isNegative: boolean;
   /** Moneda de la pierna con mayor valor (para el distintivo). */
