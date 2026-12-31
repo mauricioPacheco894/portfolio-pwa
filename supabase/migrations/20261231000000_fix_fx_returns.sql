@@ -18,7 +18,8 @@
 CREATE OR REPLACE FUNCTION public.get_portfolio_positions(p_portfolio_id uuid)
  RETURNS SETOF position_summary
  LANGUAGE plpgsql
- SECURITY DEFINER
+ SECURITY INVOKER
+ SET search_path = public
 AS $function$
 declare
   r record;
@@ -68,7 +69,7 @@ begin
       select ticker, type, quantity, price_per_unit, fees, fx_rate, date AS tx_date
       from transactions
       where portfolio_id = p_portfolio_id
-      order by date asc, created_at asc
+      order by date asc, created_at asc, id asc
   ) loop
 
     if pos_map ? r.ticker then
@@ -136,7 +137,10 @@ begin
 
       if t_shares > 0.000001 then
           v_current_price := coalesce((prices_map ->> v_ticker)::numeric, 0);
-          v_currency := coalesce(currencies_map ->> v_ticker, 'USD');
+          v_currency := coalesce(
+            currencies_map ->> v_ticker,
+            case when upper(v_ticker) like '%:BMV' or upper(v_ticker) like '%.MX' then 'MXN' else 'USD' end
+          );
 
           v_total_invested := t_shares * t_avg_price;
           v_current_value := t_shares * v_current_price;
@@ -164,7 +168,8 @@ $function$;
 CREATE OR REPLACE FUNCTION public.get_realized_pnl(p_portfolio_id uuid)
  RETURNS TABLE(ticker text, total_sold_amount numeric, total_cost_basis numeric, realized_pnl numeric, currency text, total_cost_basis_mxn numeric, total_sold_amount_mxn numeric, realized_pnl_mxn numeric)
  LANGUAGE plpgsql
- SECURITY DEFINER
+ SECURITY INVOKER
+ SET search_path = public
 AS $function$
 declare
     r record;
@@ -181,15 +186,15 @@ declare
     results_map jsonb := '{}'::jsonb;
     ticker_item jsonb;
 begin
-    select price into v_fallback_fx
-    from asset_prices
-    where ticker = 'USD-MXN'
+    select ap.price into v_fallback_fx
+    from asset_prices ap
+    where ap.ticker = 'USD-MXN'
     limit 1;
 
-    select close_price into v_earliest_fx
-    from historical_prices
-    where ticker = 'USD-MXN' and close_price > 0
-    order by date asc
+    select hp.close_price into v_earliest_fx
+    from historical_prices hp
+    where hp.ticker = 'USD-MXN' and hp.close_price > 0
+    order by hp.date asc
     limit 1;
 
     for r in (
@@ -197,7 +202,7 @@ begin
         from transactions t
         left join asset_prices a on t.ticker = a.ticker
         where t.portfolio_id = p_portfolio_id
-        order by t.date asc, t.created_at asc
+        order by t.date asc, t.created_at asc, t.id asc
     ) loop
         if costs_map ? r.ticker then
             ticker_item := costs_map -> r.ticker;
@@ -294,6 +299,8 @@ $function$;
 CREATE OR REPLACE FUNCTION public.get_portfolio_history(p_portfolio_id uuid)
  RETURNS TABLE(history_date date, value_usd numeric, value_mxn numeric, invested_usd numeric, invested_mxn numeric)
  LANGUAGE plpgsql
+ SECURITY INVOKER
+ SET search_path = public
 AS $function$
 DECLARE
   v_first_tx_date date;
@@ -356,6 +363,7 @@ BEGIN
     FROM transactions t
     LEFT JOIN asset_prices ap ON ap.ticker = t.ticker
     WHERE t.portfolio_id = p_portfolio_id
+      AND t.type IN ('BUY', 'SELL')
   ),
   tx_flows AS (
     SELECT
@@ -441,3 +449,9 @@ BEGIN
   ORDER BY dp.curr_date ASC;
 END;
 $function$;
+
+-- ---------------------------------------------------------------------------
+-- split_factor: pin search_path to satisfy security advisor
+-- ---------------------------------------------------------------------------
+
+ALTER FUNCTION public.split_factor(text, date) SET search_path = public;
