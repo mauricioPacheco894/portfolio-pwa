@@ -6,18 +6,35 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Area,
   AreaChart,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
-  ReferenceLine,
 } from 'recharts';
-import { calculateTimeWeightedReturn, type HistoryDataPoint } from '@/utils/timeWeightedReturn';
+
+import {
+  appendLivePointToHistory,
+  calculateTimeWeightedReturn,
+  type HistoryDataPoint,
+} from '@/utils/timeWeightedReturn';
 
 type TimeRange = '1D' | '1W' | '1M' | 'YTD' | '1Y' | 'ALL';
 
+const VALID_RANGES: readonly TimeRange[] = ['1D', '1W', '1M', 'YTD', '1Y', 'ALL'];
+
+export interface IntradayPoint {
+  date: string;
+  timestamp: number;
+  valueUSD: number;
+  valueMXN: number;
+  investedUSD: number;
+  investedMXN: number;
+}
+
 interface ChartDataPoint {
   date: Date;
+  dateStr: string;
   timestamp: number;
   value: number;
   invested: number;
@@ -31,41 +48,84 @@ interface PerformanceChartProps {
   totalInvested: number;
   currency: 'USD' | 'MXN';
   showValues: boolean;
-  historyData: any[];
-  intradayData?: any[];
+  historyData: HistoryDataPoint[];
+  intradayData?: IntradayPoint[];
   isLoadingIntraday?: boolean;
 }
 
-// Custom Tooltip component to handle both the floating date badge and syncing state
-const CustomTooltip = ({ active, payload, setHoverData, currency, showValues }: any) => {
-  // Sync hover data back to parent safely without trigger render warnings
-  useEffect(() => {
-    if (active && payload && payload.length) {
-      setHoverData(payload[0].payload);
-    } else {
-      setHoverData(null);
-    }
-  }, [active, payload, setHoverData]);
+const EMPTY_HISTORY: HistoryDataPoint[] = [];
+const EMPTY_INTRADAY: IntradayPoint[] = [];
 
-  if (active && payload && payload.length) {
-    const data = payload[0].payload;
+function isValidDate(d: Date): boolean {
+  return Number.isFinite(d.getTime());
+}
+
+function safeFormat(d: Date, pattern: string): string {
+  if (!isValidDate(d)) return '';
+  try {
+    return format(d, pattern, { locale: es });
+  } catch {
+    return '';
+  }
+}
+
+interface CustomTooltipProps {
+  active?: boolean;
+  payload?: Array<{ payload?: ChartDataPoint }>;
+  onHoverChange: (point: ChartDataPoint | null) => void;
+}
+
+// Custom Tooltip component to handle both the floating date badge and syncing state
+// without triggering render loops from volatile Recharts payload references.
+const CustomTooltip = ({ active, payload, onHoverChange }: CustomTooltipProps) => {
+  const point =
+    active && payload && payload.length > 0 ? (payload[0]?.payload ?? null) : null;
+  const pointTs = point?.timestamp ?? null;
+  const pointVal = point?.value ?? null;
+  const pointRef = useRef<ChartDataPoint | null>(point);
+
+  useEffect(() => {
+    pointRef.current = point;
+  });
+
+  useEffect(() => {
+    if (active && pointTs !== null && pointVal !== null && pointRef.current) {
+      onHoverChange(pointRef.current);
+    } else {
+      onHoverChange(null);
+    }
+  }, [active, pointTs, pointVal, onHoverChange]);
+
+  if (point) {
     return (
       <div className="bg-zinc-900 dark:bg-zinc-800 border border-zinc-700 text-zinc-100 text-xs px-2.5 py-1.5 rounded shadow-lg transform -translate-y-4 z-50">
-        {data.formattedDate}
+        {point.formattedDate}
       </div>
     );
   }
   return null;
 };
 
-export default function PerformanceChart({ currentValue, totalInvested, currency, showValues, historyData = [], intradayData = [], isLoadingIntraday = false }: PerformanceChartProps) {
+export default function PerformanceChart({
+  currentValue,
+  totalInvested,
+  currency,
+  showValues,
+  historyData = EMPTY_HISTORY,
+  intradayData = EMPTY_INTRADAY,
+  isLoadingIntraday = false,
+}: PerformanceChartProps) {
   const [activeRange, setActiveRange] = useState<TimeRange>('YTD');
   const [hoverData, setHoverData] = useState<ChartDataPoint | null>(null);
   const [isMouseInChart, setIsMouseInChart] = useState(false);
+  const [mountedNowMs, setMountedNowMs] = useState<number | null>(null);
 
   useEffect(() => {
+    setMountedNowMs(Date.now());
     const saved = localStorage.getItem('portfolioActiveRange');
-    if (saved) setActiveRange(saved as TimeRange);
+    if (saved && (VALID_RANGES as readonly string[]).includes(saved)) {
+      setActiveRange(saved as TimeRange);
+    }
   }, []);
 
   const handleRangeChange = (range: TimeRange) => {
@@ -74,191 +134,270 @@ export default function PerformanceChart({ currentValue, totalInvested, currency
     localStorage.setItem('portfolioActiveRange', range);
   };
 
+  const handleHoverChange = useCallback((point: ChartDataPoint | null) => {
+    setHoverData((prev) => {
+      if (!point) return prev === null ? prev : null;
+      if (
+        prev &&
+        prev.timestamp === point.timestamp &&
+        prev.value === point.value
+      ) {
+        return prev;
+      }
+      return point;
+    });
+  }, []);
+
   // Hold-to-compare: pixel-based drag using an HTML overlay
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const [isMouseDown, setIsMouseDown] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [dragStartIdx, setDragStartIdx] = useState<number | null>(null);
   const [dragEndIdx, setDragEndIdx] = useState<number | null>(null);
+  const [dragContainerWidth, setDragContainerWidth] = useState<number>(0);
 
-  // Map the real history data (for ALL, 1Y, YTD, 1M, 1W)
-  const fullData = useMemo(() => {
-    // If activeRange is 1D and we have intraday data, map that instead
-    if (activeRange === '1D' && intradayData && intradayData.length > 0) {
-      const intradayMapped = intradayData.map((d: any, i: number) => {
+  // Map the real history data (for ALL, 1Y, YTD, 1M, 1W) or intraday data (for 1D)
+  const fullData = useMemo<ChartDataPoint[]>(() => {
+    if (activeRange === '1D' && intradayData.length > 0) {
+      const validTicks = intradayData.filter((d) => {
+        const dt = new Date(d.timestamp);
+        return isValidDate(dt);
+      });
+
+      return validTicks.map((d, i) => {
         const dt = new Date(d.timestamp);
         const value = currency === 'USD' ? d.valueUSD : d.valueMXN;
         const invested = currency === 'USD' ? d.investedUSD : d.investedMXN;
-        
+
         let dailyChange = 0;
         let dailyChangePercent = 0;
-        
+
         if (i > 0) {
-          const prevValue = currency === 'USD' ? intradayData[i - 1].valueUSD : intradayData[i - 1].valueMXN;
-          const prevInvested = currency === 'USD' ? intradayData[i - 1].investedUSD : intradayData[i - 1].investedMXN;
-          
-          const currentProfit = value - invested;
-          const prevProfit = prevValue - prevInvested;
-          dailyChange = currentProfit - prevProfit;
+          const prevValue =
+            currency === 'USD'
+              ? validTicks[i - 1].valueUSD
+              : validTicks[i - 1].valueMXN;
+          dailyChange = value - prevValue;
           if (prevValue > 0) {
-             dailyChangePercent = (dailyChange / prevValue) * 100;
+            dailyChangePercent = (dailyChange / prevValue) * 100;
           }
         }
-  
+
         return {
           date: dt,
+          dateStr: safeFormat(dt, 'yyyy-MM-dd'),
           timestamp: dt.getTime(),
           value,
           invested,
-          formattedDate: format(dt, 'h:mm a', { locale: es }),
+          formattedDate: safeFormat(dt, 'h:mm a'),
           dailyChange,
-          dailyChangePercent
+          dailyChangePercent,
         };
       });
-      return intradayMapped;
     }
 
-    if (!historyData || historyData.length === 0) return [];
+    if (historyData.length === 0) return [];
 
-    const mappedData: ChartDataPoint[] = historyData.map((d, i) => {
+    const mappedData: ChartDataPoint[] = [];
+    for (let i = 0; i < historyData.length; i++) {
+      const d = historyData[i];
       const dt = parseISO(d.date);
+      if (!isValidDate(dt)) continue;
+
       const value = currency === 'USD' ? d.valueUSD : d.valueMXN;
       const invested = currency === 'USD' ? d.investedUSD : d.investedMXN;
-      
+
       let dailyChange = 0;
       let dailyChangePercent = 0;
-      
-      if (i > 0) {
-        const prevValue = currency === 'USD' ? historyData[i - 1].valueUSD : historyData[i - 1].valueMXN;
-        const prevInvested = currency === 'USD' ? historyData[i - 1].investedUSD : historyData[i - 1].investedMXN;
-        
+
+      if (mappedData.length > 0) {
+        const prev = mappedData[mappedData.length - 1];
         const currentProfit = value - invested;
-        const prevProfit = prevValue - prevInvested;
+        const prevProfit = prev.value - prev.invested;
         dailyChange = currentProfit - prevProfit;
-        if (prevValue > 0) {
-           dailyChangePercent = (dailyChange / prevValue) * 100;
+        if (prev.value > 0) {
+          dailyChangePercent = (dailyChange / prev.value) * 100;
         }
       }
 
-      return {
+      mappedData.push({
         date: dt,
+        dateStr: d.date,
         timestamp: dt.getTime(),
         value,
         invested,
         formattedDate: d.formattedDate,
         dailyChange,
-        dailyChangePercent
-      };
-    });
-
-    if (mappedData.length > 0 && activeRange !== '1D') {
-      const now = new Date();
-      const prevData = mappedData[mappedData.length - 1];
-      const currentProfit = currentValue - totalInvested;
-      const prevProfit = prevData.value - prevData.invested;
-      const dailyChange = currentProfit - prevProfit;
-      const dailyChangePercent = prevData.value > 0 ? (dailyChange / prevData.value) * 100 : 0;
-
-      mappedData.push({
-        date: now,
-        timestamp: now.getTime(),
-        value: currentValue,
-        invested: totalInvested,
-        formattedDate: format(now, "d MMM yyyy", { locale: es }),
-        dailyChange,
-        dailyChangePercent
+        dailyChangePercent,
       });
     }
 
-    return mappedData;
-  }, [historyData, currency, currentValue, totalInvested, activeRange, intradayData]);
+    if (mountedNowMs !== null && mappedData.length > 0 && activeRange !== '1D') {
+      const now = new Date(mountedNowMs);
+      const todayStr = safeFormat(now, 'yyyy-MM-dd');
+      const lastPt = mappedData[mappedData.length - 1];
 
-  // Filter data based on selected range
+      if (lastPt.dateStr === todayStr) {
+        const prevPt =
+          mappedData.length >= 2 ? mappedData[mappedData.length - 2] : null;
+        const dailyChange = prevPt
+          ? currentValue - totalInvested - (prevPt.value - prevPt.invested)
+          : 0;
+        const dailyChangePercent =
+          prevPt && prevPt.value > 0 ? (dailyChange / prevPt.value) * 100 : 0;
+
+        mappedData[mappedData.length - 1] = {
+          ...lastPt,
+          value: currentValue,
+          invested: totalInvested,
+          dailyChange,
+          dailyChangePercent,
+        };
+      } else {
+        const currentProfit = currentValue - totalInvested;
+        const prevProfit = lastPt.value - lastPt.invested;
+        const dailyChange = currentProfit - prevProfit;
+        const dailyChangePercent =
+          lastPt.value > 0 ? (dailyChange / lastPt.value) * 100 : 0;
+
+        mappedData.push({
+          date: now,
+          dateStr: todayStr,
+          timestamp: now.getTime(),
+          value: currentValue,
+          invested: totalInvested,
+          formattedDate: safeFormat(now, 'd MMM yyyy'),
+          dailyChange,
+          dailyChangePercent,
+        });
+      }
+    }
+
+    return mappedData;
+  }, [
+    historyData,
+    currency,
+    currentValue,
+    totalInvested,
+    activeRange,
+    intradayData,
+    mountedNowMs,
+  ]);
+
+  const referenceToday = useMemo(() => {
+    if (mountedNowMs !== null) return new Date(mountedNowMs);
+    if (historyData.length > 0) {
+      const parsed = parseISO(historyData[historyData.length - 1].date);
+      if (isValidDate(parsed)) return parsed;
+    }
+    return new Date(0);
+  }, [mountedNowMs, historyData]);
+
+  // Filter data based on selected range, including the base point on or before
+  // startDateStr so the plotted start matches calculateTimeWeightedReturn.
   const chartData = useMemo(() => {
-    const today = new Date();
-    let startDate = new Date();
+    if (fullData.length === 0) return [];
+
+    let startDate: Date;
 
     switch (activeRange) {
       case '1D':
-        if (intradayData && intradayData.length > 0) {
-          // No need to filter intradayData, it's already only for today
+        if (intradayData.length > 0) {
           return fullData;
         }
-        startDate = subDays(today, 2);
-        break;
+        return fullData.slice(-2);
       case '1W':
-        startDate = subDays(today, 7);
+        startDate = subDays(referenceToday, 7);
         break;
       case '1M':
-        startDate = subMonths(today, 1);
+        startDate = subMonths(referenceToday, 1);
         break;
       case 'YTD':
-        startDate = startOfYear(today);
+        startDate = startOfYear(referenceToday);
         break;
       case '1Y':
-        startDate = subYears(today, 1);
+        startDate = subYears(referenceToday, 1);
         break;
       case 'ALL':
         return fullData;
     }
 
-    const startDateStr = format(startDate, 'yyyy-MM-dd');
-    return fullData.filter(d => format(d.date, 'yyyy-MM-dd') >= startDateStr);
-  }, [fullData, activeRange]);
+    const startDateStr = safeFormat(startDate, 'yyyy-MM-dd');
+    let baseIdx = -1;
+    for (let i = 0; i < fullData.length; i++) {
+      if (fullData[i].dateStr <= startDateStr) baseIdx = i;
+      else break;
+    }
+    if (baseIdx < 0) baseIdx = 0;
+    const sliced = fullData.slice(baseIdx);
+    return sliced.length > 0 ? sliced : fullData.slice(-1);
+  }, [fullData, activeRange, intradayData.length, referenceToday]);
 
   // Map pixel X to the nearest data index
-  const getDataIndexFromPixelX = useCallback((pixelX: number): number => {
-    const container = chartContainerRef.current;
-    if (!container || chartData.length === 0) return 0;
-    const containerWidth = container.offsetWidth;
-    const clampedX = Math.max(0, Math.min(pixelX, containerWidth));
-    const ratio = clampedX / containerWidth;
-    const index = Math.round(ratio * (chartData.length - 1));
-    return Math.max(0, Math.min(index, chartData.length - 1));
-  }, [chartData]);
+  const getDataIndexFromPixelX = useCallback(
+    (pixelX: number): number => {
+      const container = chartContainerRef.current;
+      if (!container || chartData.length <= 1) return 0;
+      const containerWidth = container.offsetWidth;
+      if (containerWidth <= 0) return 0;
+      const clampedX = Math.max(0, Math.min(pixelX, containerWidth));
+      const ratio = clampedX / containerWidth;
+      const index = Math.round(ratio * (chartData.length - 1));
+      return Math.max(0, Math.min(index, chartData.length - 1));
+    },
+    [chartData],
+  );
 
   // Mouse handlers — drag only activates after moving 15px+ while holding
   const dragStartPixelRef = useRef<number | null>(null);
   const pendingDragIdxRef = useRef<number | null>(null);
   const DRAG_THRESHOLD = 15; // pixels before entering drag mode
 
-  const handleMouseDown = useCallback((e: React.MouseEvent) => {
-    const container = chartContainerRef.current;
-    if (!container) return;
-    const rect = container.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const idx = getDataIndexFromPixelX(x);
+  const handleMouseDown = useCallback(
+    (e: React.MouseEvent) => {
+      const container = chartContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const idx = getDataIndexFromPixelX(x);
 
-    // Don't enter drag mode yet — just record start position
-    dragStartPixelRef.current = x;
-    pendingDragIdxRef.current = idx;
-    setIsMouseDown(true);
-  }, [getDataIndexFromPixelX]);
+      // Don't enter drag mode yet — just record start position
+      dragStartPixelRef.current = x;
+      pendingDragIdxRef.current = idx;
+      setDragContainerWidth(container.offsetWidth);
+      setIsMouseDown(true);
+    },
+    [getDataIndexFromPixelX],
+  );
 
-  const handleMouseMove = useCallback((e: React.MouseEvent) => {
-    const container = chartContainerRef.current;
-    if (!container) return;
-    const rect = container.getBoundingClientRect();
-    const x = Math.max(0, Math.min(e.clientX - rect.left, rect.width));
+  const handleMouseMove = useCallback(
+    (e: React.MouseEvent) => {
+      const container = chartContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      const x = Math.max(0, Math.min(e.clientX - rect.left, rect.width));
 
-    // If mouse is down but we haven't entered drag mode yet, check threshold
-    if (dragStartPixelRef.current !== null && !isDragging) {
-      const distance = Math.abs(x - dragStartPixelRef.current);
-      if (distance >= DRAG_THRESHOLD) {
-        // Now enter drag mode
-        setIsDragging(true);
-        setDragStartIdx(pendingDragIdxRef.current);
-        setDragEndIdx(getDataIndexFromPixelX(x));
-        setHoverData(null);
+      // If mouse is down but we haven't entered drag mode yet, check threshold
+      if (dragStartPixelRef.current !== null && !isDragging) {
+        const distance = Math.abs(x - dragStartPixelRef.current);
+        if (distance >= DRAG_THRESHOLD) {
+          // Now enter drag mode
+          setIsDragging(true);
+          setDragContainerWidth(rect.width);
+          setDragStartIdx(pendingDragIdxRef.current);
+          setDragEndIdx(getDataIndexFromPixelX(x));
+          setHoverData(null);
+        }
+        return;
       }
-      return;
-    }
 
-    // Already dragging — update end position
-    if (isDragging) {
-      setDragEndIdx(getDataIndexFromPixelX(x));
-    }
-  }, [isDragging, getDataIndexFromPixelX]);
+      // Already dragging — update end position
+      if (isDragging) {
+        setDragEndIdx(getDataIndexFromPixelX(x));
+      }
+    },
+    [isDragging, getDataIndexFromPixelX],
+  );
 
   // On release, clear everything — go back to normal
   const handleMouseUp = useCallback(() => {
@@ -291,12 +430,13 @@ export default function PerformanceChart({ currentValue, totalInvested, currency
     return () => window.removeEventListener('mouseup', onMouseUp);
   }, [isDragging, handleMouseUp]);
 
-  // Robust detection of mouse leaving chart area (catches fast exits)
+  // Robust detection of mouse leaving chart area (catches fast exits).
+  // Attached unconditionally so it still works when data finishes loading.
   useEffect(() => {
-    const container = chartContainerRef.current;
-    if (!container) return;
-
     const onDocMouseMove = (e: MouseEvent) => {
+      const container = chartContainerRef.current;
+      if (!container) return;
+
       const rect = container.getBoundingClientRect();
       const inside =
         e.clientX >= rect.left &&
@@ -305,10 +445,10 @@ export default function PerformanceChart({ currentValue, totalInvested, currency
         e.clientY <= rect.bottom;
 
       if (inside) {
-        setIsMouseInChart(true);
+        setIsMouseInChart((prev) => (prev ? prev : true));
       } else {
-        setIsMouseInChart(false);
-        setHoverData(null);
+        setIsMouseInChart((prev) => (prev ? false : prev));
+        setHoverData((prev) => (prev === null ? prev : null));
       }
     };
 
@@ -316,15 +456,20 @@ export default function PerformanceChart({ currentValue, totalInvested, currency
     return () => document.removeEventListener('mousemove', onDocMouseMove);
   }, []);
 
-  if (chartData.length === 0) return null;
+  if (historyData.length === 0 && intradayData.length === 0 && !isLoadingIntraday) {
+    return null;
+  }
 
   // Determine comparison points
-  const firstPoint = chartData[0];
-  const displayPoint = hoverData || chartData[chartData.length - 1];
+  const firstPoint = chartData[0] ?? null;
+  const lastChartPoint = chartData[chartData.length - 1] ?? null;
+  const displayPoint = hoverData || lastChartPoint;
 
   let compareStart = firstPoint;
   let compareEnd = displayPoint;
   let isHoldCompare = false;
+  let dragLo = 0;
+  let dragHi = 0;
 
   if (isDragging && dragStartIdx !== null && dragEndIdx !== null) {
     const lo = Math.min(dragStartIdx, dragEndIdx);
@@ -332,92 +477,109 @@ export default function PerformanceChart({ currentValue, totalInvested, currency
     if (lo !== hi && chartData[lo] && chartData[hi]) {
       compareStart = chartData[lo];
       compareEnd = chartData[hi];
+      dragLo = lo;
+      dragHi = hi;
       isHoldCompare = true;
     }
   }
 
-  // Dollar change: money gained in the window, net of deposits and
-  // withdrawals — profit(end) minus profit(start). That part was right.
-  const currentProfit = compareEnd.value - compareEnd.invested;
-  const initialProfit = compareStart.value - compareStart.invested;
-
   let prevCloseValue: number | null = null;
-  if (historyData && historyData.length > 0) {
+  if (historyData.length > 0) {
     const lastDay = historyData[historyData.length - 1];
     prevCloseValue = currency === 'USD' ? lastDay.valueUSD : lastDay.valueMXN;
   }
 
-  let valueChange: number;
-  let percentChange: number;
+  let valueChange = 0;
+  let percentChange = 0;
 
-  if (activeRange === '1D' && !isHoldCompare && prevCloseValue !== null) {
-    // Day view: compare values directly (tick vs previous close). The old
-    // formula compared profits, but the intraday ticks carry the positions
-    // cost basis while the previous close carries net cash flow, so ~$5,351
-    // of already-realized gains leaked in as if they were today's move.
-    // Values need no invested figure at all, so the phantom is gone.
-    valueChange = compareEnd.value - prevCloseValue;
-    percentChange = prevCloseValue > 0 ? (valueChange / prevCloseValue) * 100 : 0;
-  } else {
-    valueChange = currentProfit - initialProfit;
+  if (compareStart && compareEnd) {
+    if (activeRange === '1D' && !isHoldCompare && prevCloseValue !== null) {
+      valueChange = compareEnd.value - prevCloseValue;
+      percentChange =
+        prevCloseValue > 0 ? (valueChange / prevCloseValue) * 100 : 0;
+    } else if (isHoldCompare) {
+      if (activeRange === '1D' && intradayData.length > 0) {
+        valueChange = compareEnd.value - compareStart.value;
+        percentChange =
+          compareStart.value > 0 ? (valueChange / compareStart.value) * 100 : 0;
+      } else {
+        const currentProfit = compareEnd.value - compareEnd.invested;
+        const initialProfit = compareStart.value - compareStart.invested;
+        valueChange = currentProfit - initialProfit;
 
-    if (isHoldCompare) {
-      // Dragged window: single-period return net of flows over the dragged
-      // points, on the starting value as base (not the ending invested).
-      const startValue = compareStart.value;
-      const flowAdjustedGain =
-        (compareEnd.value - compareStart.value) -
-        (compareEnd.invested - compareStart.invested);
-      percentChange = startValue > 0 ? (flowAdjustedGain / startValue) * 100 : 0;
+        const dragSlice: HistoryDataPoint[] = chartData
+          .slice(dragLo, dragHi + 1)
+          .map((p) => ({
+            date: p.dateStr,
+            valueUSD: currency === 'USD' ? p.value : 0,
+            valueMXN: currency === 'MXN' ? p.value : 0,
+            investedUSD: currency === 'USD' ? p.invested : 0,
+            investedMXN: currency === 'MXN' ? p.invested : 0,
+            formattedDate: p.formattedDate,
+          }));
+        percentChange =
+          dragSlice.length >= 2
+            ? calculateTimeWeightedReturn(dragSlice, dragSlice[0].date, currency) * 100
+            : 0;
+      }
     } else {
-      // Range views: time-weighted return from the range start to the
-      // hovered (or last) point — the same measure as the Mes/YTD header
-      // KPIs, so both numbers finally agree. The old formula divided the
-      // dollar gain by the invested amount at the END of the window, which
-      // understates the return whenever deposits were made during the
-      // window (e.g. 1Y showed -3.20% when the true TWR was +1.76%).
-      const now = new Date();
+      const currentProfit = compareEnd.value - compareEnd.invested;
+      const initialProfit = compareStart.value - compareStart.invested;
+      valueChange = currentProfit - initialProfit;
+
       let rangeStartStr: string;
       switch (activeRange) {
         case '1W':
-          rangeStartStr = format(subDays(now, 7), 'yyyy-MM-dd');
+          rangeStartStr = safeFormat(subDays(referenceToday, 7), 'yyyy-MM-dd');
           break;
         case '1M':
-          rangeStartStr = format(subMonths(now, 1), 'yyyy-MM-dd');
+          rangeStartStr = safeFormat(subMonths(referenceToday, 1), 'yyyy-MM-dd');
           break;
         case 'YTD':
-          rangeStartStr = format(startOfYear(now), 'yyyy-MM-dd');
+          rangeStartStr = safeFormat(startOfYear(referenceToday), 'yyyy-MM-dd');
           break;
         case '1Y':
-          rangeStartStr = format(subYears(now, 1), 'yyyy-MM-dd');
+          rangeStartStr = safeFormat(subYears(referenceToday, 1), 'yyyy-MM-dd');
           break;
         case 'ALL':
-          rangeStartStr = historyData.length > 0 ? historyData[0].date : format(now, 'yyyy-MM-dd');
+          rangeStartStr =
+            historyData.length > 0
+              ? historyData[0].date
+              : safeFormat(referenceToday, 'yyyy-MM-dd');
           break;
         default:
-          rangeStartStr = format(now, 'yyyy-MM-dd');
+          rangeStartStr = safeFormat(referenceToday, 'yyyy-MM-dd');
       }
 
-      // When hovering, measure the TWR only up to the hovered date: slice
-      // the series at the last history point on or before that date. The
-      // appended "today" point maps to the last history point, so the
-      // percentage is as of the last close — exactly like the header KPIs.
-      let series: HistoryDataPoint[] = historyData;
+      let liveHistory: HistoryDataPoint[] = historyData;
+      if (mountedNowMs !== null && historyData.length > 0 && activeRange !== '1D') {
+        const todayStr = safeFormat(new Date(mountedNowMs), 'yyyy-MM-dd');
+        const lastPt = historyData[historyData.length - 1];
+        liveHistory = appendLivePointToHistory(historyData, {
+          date: todayStr,
+          valueUSD: currency === 'USD' ? currentValue : lastPt.valueUSD,
+          valueMXN: currency === 'MXN' ? currentValue : lastPt.valueMXN,
+          investedUSD: currency === 'USD' ? totalInvested : lastPt.investedUSD,
+          investedMXN: currency === 'MXN' ? totalInvested : lastPt.investedMXN,
+        });
+      }
+
+      let series: HistoryDataPoint[] = liveHistory;
       if (hoverData) {
-        const hoverDateStr = format(hoverData.date, 'yyyy-MM-dd');
         let hoverIdx = -1;
-        for (let i = 0; i < historyData.length; i++) {
-          if (historyData[i].date <= hoverDateStr) hoverIdx = i;
+        for (let i = 0; i < liveHistory.length; i++) {
+          if (liveHistory[i].date <= hoverData.dateStr) hoverIdx = i;
           else break;
         }
-        if (hoverIdx >= 0) series = historyData.slice(0, hoverIdx + 1);
+        if (hoverIdx >= 0) series = liveHistory.slice(0, hoverIdx + 1);
       }
 
-      percentChange = calculateTimeWeightedReturn(series, rangeStartStr, currency) * 100;
+      percentChange =
+        calculateTimeWeightedReturn(series, rangeStartStr, currency) * 100;
     }
   }
 
-  const isPositive = valueChange >= 0;
+  const isPositive = percentChange >= 0;
 
   const lineColor = isPositive ? '#10b981' : '#ef4444';
   const gradientId = `colorValue-${activeRange}`;
@@ -430,22 +592,17 @@ export default function PerformanceChart({ currentValue, totalInvested, currency
     }).format(val);
   };
 
-  const ranges: TimeRange[] = ['1D', '1W', '1M', 'YTD', '1Y', 'ALL'];
-
   const xAxisFormatter = (val: number) => {
-    try {
-      const date = new Date(val);
-      if (activeRange === '1D') {
-        return format(date, 'h:mm a', { locale: es });
-      } else if (activeRange === '1W') {
-        return format(date, 'd MMM', { locale: es });
-      } else if (activeRange === '1M' || activeRange === 'YTD' || activeRange === '1Y') {
-        return format(date, 'MMM yyyy', { locale: es });
-      } else {
-        return format(date, 'yyyy', { locale: es });
-      }
-    } catch {
-      return '';
+    const date = new Date(val);
+    if (!isValidDate(date)) return '';
+    if (activeRange === '1D') {
+      return safeFormat(date, 'h:mm a');
+    } else if (activeRange === '1W') {
+      return safeFormat(date, 'd MMM');
+    } else if (activeRange === '1M' || activeRange === 'YTD' || activeRange === '1Y') {
+      return safeFormat(date, 'MMM yyyy');
+    } else {
+      return safeFormat(date, 'yyyy');
     }
   };
 
@@ -453,38 +610,51 @@ export default function PerformanceChart({ currentValue, totalInvested, currency
   let highlightLeft: number | null = null;
   let highlightWidth: number | null = null;
 
-  if (isDragging && dragStartIdx !== null && dragEndIdx !== null && chartContainerRef.current) {
-    const containerWidth = chartContainerRef.current.offsetWidth;
+  if (
+    isDragging &&
+    dragStartIdx !== null &&
+    dragEndIdx !== null &&
+    chartData.length > 1 &&
+    dragContainerWidth > 0
+  ) {
     const lo = Math.min(dragStartIdx, dragEndIdx);
     const hi = Math.max(dragStartIdx, dragEndIdx);
-    const startPx = (lo / (chartData.length - 1)) * containerWidth;
-    const endPx = (hi / (chartData.length - 1)) * containerWidth;
+    const startPx = (lo / (chartData.length - 1)) * dragContainerWidth;
+    const endPx = (hi / (chartData.length - 1)) * dragContainerWidth;
     highlightLeft = startPx;
     highlightWidth = endPx - startPx;
   }
+
+  const headerValue = isHoldCompare
+    ? (compareEnd?.value ?? currentValue)
+    : (displayPoint?.value ?? currentValue);
 
   return (
     <div className="w-full bg-card rounded-xl border border-border shadow-sm p-4 sm:p-6 mb-6">
       {/* Header with big number and percentage */}
       <div className="flex flex-col mb-6">
         <h3 className="text-3xl font-bold text-foreground tracking-tight">
-          {formatCurrency(isHoldCompare ? compareEnd.value : displayPoint.value)}
+          {formatCurrency(headerValue)}
         </h3>
-        <div className={`flex items-center gap-2 mt-1 ${isPositive ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>
+        <div
+          className={`flex items-center gap-2 mt-1 ${isPositive ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}
+        >
           <span className="font-medium text-lg">
-            {valueChange > 0 ? '+' : ''}{formatCurrency(valueChange)}
+            {valueChange > 0 ? '+' : ''}
+            {formatCurrency(valueChange)}
           </span>
           <span className="font-semibold text-lg">
-            ({valueChange > 0 ? '+' : ''}{showValues ? percentChange.toFixed(2) : '***'}%)
+            ({percentChange > 0 ? '+' : ''}
+            {showValues ? percentChange.toFixed(2) : '***'}%)
           </span>
           <span className="text-muted-foreground text-sm font-normal ml-2">
-            {isHoldCompare
-              ? `${format(compareStart.date, 'd MMM yyyy', { locale: es })} – ${format(compareEnd.date, 'd MMM yyyy', { locale: es })}`
+            {isHoldCompare && compareStart && compareEnd
+              ? `${safeFormat(compareStart.date, 'd MMM yyyy')} – ${safeFormat(compareEnd.date, 'd MMM yyyy')}`
               : activeRange}
           </span>
         </div>
         <div className="text-sm text-muted-foreground mt-1 h-5">
-          {!isHoldCompare && displayPoint.formattedDate}
+          {!isHoldCompare && displayPoint?.formattedDate}
         </div>
       </div>
 
@@ -503,73 +673,82 @@ export default function PerformanceChart({ currentValue, totalInvested, currency
           <div className="w-full h-full flex items-center justify-center">
             <div className="w-8 h-8 border-4 border-emerald-500 border-t-transparent rounded-full animate-spin"></div>
           </div>
+        ) : chartData.length === 0 ? (
+          <div className="w-full h-full flex items-center justify-center text-sm text-muted-foreground">
+            Sin datos disponibles para este rango
+          </div>
         ) : (
           <ResponsiveContainer width="100%" height="100%">
             <AreaChart
-            data={chartData}
-            margin={{ top: 5, right: 0, left: 0, bottom: 5 }}
-            style={{ outline: 'none', border: 'none' }}
-            onMouseLeave={() => setHoverData(null)}
-          >
-            <defs>
-              <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-                <stop offset="5%" stopColor={lineColor} stopOpacity={0.4}/>
-                <stop offset="95%" stopColor={lineColor} stopOpacity={0}/>
-              </linearGradient>
-            </defs>
-            <XAxis
-              dataKey="timestamp"
-              hide={false}
-              tickFormatter={xAxisFormatter}
-              axisLine={false}
-              tickLine={false}
-              tick={{ fill: '#71717a', fontSize: 12 }}
-              minTickGap={50}
-              dy={10}
-              style={{ pointerEvents: 'none' }}
-              type="number"
-              domain={['dataMin', 'dataMax']}
-            />
-            <YAxis
-              domain={['auto', 'auto']}
-              hide={true}
-            />
-            {activeRange === '1D' && prevCloseValue !== null && (
-              <ReferenceLine 
-                y={prevCloseValue} 
-                stroke="#a1a1aa" 
-                strokeDasharray="4 4" 
-                label={{ 
-                  position: 'insideTopRight', 
-                  value: `Cierre ant. ${formatCurrency(prevCloseValue)}`, 
-                  fill: '#a1a1aa', 
-                  fontSize: 12,
-                  dy: -10 
-                }} 
+              data={chartData}
+              margin={{ top: 5, right: 0, left: 0, bottom: 5 }}
+              style={{ outline: 'none', border: 'none' }}
+              onMouseLeave={() => setHoverData(null)}
+            >
+              <defs>
+                <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor={lineColor} stopOpacity={0.4} />
+                  <stop offset="95%" stopColor={lineColor} stopOpacity={0} />
+                </linearGradient>
+              </defs>
+              <XAxis
+                dataKey="timestamp"
+                hide={false}
+                tickFormatter={xAxisFormatter}
+                axisLine={false}
+                tickLine={false}
+                tick={{ fill: '#71717a', fontSize: 12 }}
+                minTickGap={50}
+                dy={10}
+                style={{ pointerEvents: 'none' }}
+                type="number"
+                domain={['dataMin', 'dataMax']}
               />
-            )}
-            {/* Only show tooltip when mouse is in chart and NOT dragging */}
-            {!isDragging && isMouseInChart && (
-              <Tooltip
-                content={<CustomTooltip setHoverData={setHoverData} currency={currency} showValues={showValues} />}
-                cursor={{ stroke: '#71717a', strokeWidth: 1, strokeDasharray: '4 4' }}
+              <YAxis domain={['auto', 'auto']} hide={true} />
+              {activeRange === '1D' && prevCloseValue !== null && (
+                <ReferenceLine
+                  y={prevCloseValue}
+                  stroke="#a1a1aa"
+                  strokeDasharray="4 4"
+                  label={{
+                    position: 'insideTopRight',
+                    value: `Cierre ant. ${formatCurrency(prevCloseValue)}`,
+                    fill: '#a1a1aa',
+                    fontSize: 12,
+                    dy: -10,
+                  }}
+                />
+              )}
+              {/* Only show tooltip when mouse is in chart and NOT dragging */}
+              {!isDragging && isMouseInChart && (
+                <Tooltip
+                  content={<CustomTooltip onHoverChange={handleHoverChange} />}
+                  cursor={{
+                    stroke: '#71717a',
+                    strokeWidth: 1,
+                    strokeDasharray: '4 4',
+                  }}
+                  isAnimationActive={false}
+                  position={{ y: 220 }}
+                  wrapperStyle={{ pointerEvents: 'none', zIndex: 100 }}
+                />
+              )}
+              <Area
+                type="linear"
+                dataKey="value"
+                stroke={lineColor}
+                fillOpacity={1}
+                fill={`url(#${gradientId})`}
+                strokeWidth={2}
+                activeDot={
+                  isDragging || !isMouseInChart
+                    ? false
+                    : { r: 5, fill: lineColor, stroke: 'white', strokeWidth: 2 }
+                }
                 isAnimationActive={false}
-                position={{ y: 220 }}
-                wrapperStyle={{ pointerEvents: 'none', zIndex: 100 }}
               />
-            )}
-            <Area
-              type="linear"
-              dataKey="value"
-              stroke={lineColor}
-              fillOpacity={1}
-              fill={`url(#${gradientId})`}
-              strokeWidth={2}
-              activeDot={isDragging || !isMouseInChart ? false : { r: 5, fill: lineColor, stroke: 'white', strokeWidth: 2 }}
-              isAnimationActive={false}
-            />
-          </AreaChart>
-        </ResponsiveContainer>
+            </AreaChart>
+          </ResponsiveContainer>
         )}
 
         {/* Overlay — captures mousemove while mouse is pressed (for threshold detection and active dragging) */}
@@ -586,26 +765,28 @@ export default function PerformanceChart({ currentValue, totalInvested, currency
         )}
 
         {/* Highlight band while holding */}
-        {highlightLeft !== null && highlightWidth !== null && highlightWidth > 2 && (
-          <div
-            className="absolute top-0 bottom-0 pointer-events-none rounded-sm"
-            style={{
-              zIndex: 15,
-              left: `${highlightLeft}px`,
-              width: `${highlightWidth}px`,
-              background: isPositive
-                ? 'rgba(16, 185, 129, 0.1)'
-                : 'rgba(239, 68, 68, 0.1)',
-              borderLeft: `1.5px solid ${isPositive ? 'rgba(16, 185, 129, 0.4)' : 'rgba(239, 68, 68, 0.4)'}`,
-              borderRight: `1.5px solid ${isPositive ? 'rgba(16, 185, 129, 0.4)' : 'rgba(239, 68, 68, 0.4)'}`,
-            }}
-          />
-        )}
+        {highlightLeft !== null &&
+          highlightWidth !== null &&
+          highlightWidth > 2 && (
+            <div
+              className="absolute top-0 bottom-0 pointer-events-none rounded-sm"
+              style={{
+                zIndex: 15,
+                left: `${highlightLeft}px`,
+                width: `${highlightWidth}px`,
+                background: isPositive
+                  ? 'rgba(16, 185, 129, 0.1)'
+                  : 'rgba(239, 68, 68, 0.1)',
+                borderLeft: `1.5px solid ${isPositive ? 'rgba(16, 185, 129, 0.4)' : 'rgba(239, 68, 68, 0.4)'}`,
+                borderRight: `1.5px solid ${isPositive ? 'rgba(16, 185, 129, 0.4)' : 'rgba(239, 68, 68, 0.4)'}`,
+              }}
+            />
+          )}
       </div>
 
       {/* Time Range Selector */}
       <div className="flex items-center gap-2 mt-6 border-t border-border pt-4 overflow-x-auto pb-1 no-scrollbar">
-        {ranges.map((range) => (
+        {VALID_RANGES.map((range) => (
           <button
             key={range}
             onClick={() => handleRangeChange(range)}

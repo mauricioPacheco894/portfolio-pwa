@@ -1,6 +1,7 @@
 'use server';
 
 import YahooFinance from 'yahoo-finance2';
+
 import { createClient } from '@/lib/supabaseServer';
 
 const yahooFinance = new YahooFinance();
@@ -19,6 +20,27 @@ function getYahooTicker(ticker: string): string {
   }
   
   return cleanTicker;
+}
+
+function getMexicoStartOfDay(now: Date = new Date()): Date {
+  const mxDate = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Mexico_City',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+  return new Date(`${mxDate}T00:00:00-06:00`);
+}
+
+function isValidQuote<T extends { date: Date; close: number | null }>(
+  q: T,
+): q is T & { close: number } {
+  return (
+    q.date instanceof Date &&
+    Number.isFinite(q.date.getTime()) &&
+    q.close != null &&
+    Number.isFinite(q.close)
+  );
 }
 
 export async function getPortfolioIntraday(portfolioId: string) {
@@ -46,14 +68,13 @@ export async function getPortfolioIntraday(portfolioId: string) {
     const fallbackRate = rateData?.price || 20.0;
 
     // Fetch intraday USDMXN=X
-    let usdMxnQuotes: { date: Date, close: number }[] = [];
-    const period1 = new Date();
-    period1.setHours(0, 0, 0, 0);
+    let usdMxnQuotes: { date: Date; close: number }[] = [];
+    const period1 = getMexicoStartOfDay();
 
     try {
       const res = await yahooFinance.chart('USDMXN=X', { period1, interval: '15m' });
-      usdMxnQuotes = res.quotes.map(q => ({ date: q.date, close: q.close || fallbackRate }));
-    } catch (e) {
+      usdMxnQuotes = res.quotes.filter(isValidQuote).map(q => ({ date: q.date, close: q.close }));
+    } catch {
       console.error('Failed to fetch intraday USDMXN=X, using fallback');
     }
 
@@ -74,7 +95,7 @@ export async function getPortfolioIntraday(portfolioId: string) {
     };
 
     // 3. Fetch intraday data for all active tickers
-    const tickerQuotes = new Map<string, { date: Date, close: number }[]>();
+    const tickerQuotes = new Map<string, { date: Date; close: number }[]>();
     const allTimestamps = new Set<number>();
 
     await Promise.all(
@@ -83,8 +104,8 @@ export async function getPortfolioIntraday(portfolioId: string) {
         try {
           const res = await yahooFinance.chart(yahooTicker, { period1, interval: '15m' });
           const quotes = res.quotes
-            .filter(q => q.close !== null)
-            .map(q => ({ date: q.date, close: q.close! }));
+            .filter(isValidQuote)
+            .map(q => ({ date: q.date, close: q.close }));
           tickerQuotes.set(pos.ticker, quotes);
           quotes.forEach(q => allTimestamps.add(q.date.getTime()));
         } catch (e: any) {
@@ -100,9 +121,6 @@ export async function getPortfolioIntraday(portfolioId: string) {
     }
 
     const sortedTimestamps = Array.from(allTimestamps).sort((a, b) => a - b);
-    
-    let totalInvestedUSD = 0;
-    let totalInvestedMXN = 0;
 
     const dataPoints = sortedTimestamps.map(ts => {
       let valueUSD = 0;

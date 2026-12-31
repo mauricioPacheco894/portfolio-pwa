@@ -1,3 +1,4 @@
+import { format, startOfYear, subMonths } from 'date-fns';
 import { useMemo } from 'react';
 
 import { AssetPosition, ConsolidatedPosition, RebalanceSuggestion } from '@/types/portfolio';
@@ -11,7 +12,11 @@ import {
   type RebalanceItem,
 } from '@/utils/portfolioMath';
 import { normalizeTicker } from '@/utils/tickerMapping';
-import { calculateTimeWeightedReturn, HistoryDataPoint } from '@/utils/timeWeightedReturn';
+import {
+  appendLivePointToHistory,
+  calculateTimeWeightedReturn,
+  HistoryDataPoint,
+} from '@/utils/timeWeightedReturn';
 
 type Portfolio = Database['public']['Tables']['portfolios']['Row'];
 
@@ -26,6 +31,7 @@ export function usePortfolioCalculations(
   depositAmount: string = '0',
   frozenInvestedMXN: number | null = null,
   frozenInvestedUSD: number | null = null,
+  liveValues: { valueUSD: number; valueMXN: number } | null = null,
 ) {
   const exchangeRate = currency === 'USD' ? 1 : usdMxnRate;
 
@@ -48,18 +54,24 @@ export function usePortfolioCalculations(
     holdings.forEach((h) => {
       const normTicker = normalizeTicker(h.ticker, targetKeys);
       const valUSD =
-        h.marketValueGlobal ||
-        (h.currency === 'MXN' ? h.currentValue / exchangeRate : h.currentValue);
+        h.marketValueGlobal ??
+        (h.currency === 'MXN' ? h.currentValue / usdMxnRate : h.currentValue);
       mapUSD[normTicker] = (mapUSD[normTicker] || 0) + valUSD;
 
       const investedUSD = h.totalInvestedGlobal || 0;
       const plUSD = h.plDollarsGlobal || 0;
+      const valMXN = valUSD * usdMxnRate;
+      const investedMXN = h.totalInvestedMxn ?? investedUSD * usdMxnRate;
+      const plMXN = valMXN - investedMXN;
+
       const existing = positionsByTicker.get(normTicker);
       if (existing) {
         existing.quantity += h.totalQuantity;
         existing.marketValueUSD += valUSD;
         existing.totalInvestedUSD += investedUSD;
         existing.plUSD += plUSD;
+        existing.totalInvestedMXN += investedMXN;
+        existing.plMXN += plMXN;
       } else {
         positionsByTicker.set(normTicker, {
           ticker: normTicker,
@@ -67,6 +79,8 @@ export function usePortfolioCalculations(
           marketValueUSD: valUSD,
           totalInvestedUSD: investedUSD,
           plUSD,
+          totalInvestedMXN: investedMXN,
+          plMXN,
           isNegative: false,
           currency: h.currency ?? 'USD',
         });
@@ -95,7 +109,7 @@ export function usePortfolioCalculations(
     });
 
     return { mapUSD, positions, derivedPrices };
-  }, [holdings, portfolio.target_allocation, exchangeRate]);
+  }, [holdings, portfolio.target_allocation, usdMxnRate]);
 
   const consolidatedPositions = consolidated.positions;
 
@@ -211,27 +225,45 @@ export function usePortfolioCalculations(
   // first point after it: with gaps in the history that would silently
   // measure a shorter, arbitrary period). Daily returns net out each day's
   // cash flow, so deposits and withdrawals do not inflate the return, and
-  // the denominator is each day's starting value rather than the current
-  // invested amount.
+  // live intraday values update the trailing point so the header KPIs agree
+  // with the performance chart.
   const { monthlyReturn, ytdReturn } = useMemo(() => {
     if (!historyData || historyData.length < 2) {
       return { monthlyReturn: 0, ytdReturn: 0 };
     }
 
     const today = new Date();
-    const formatYMD = (d: Date) => d.toISOString().split('T')[0];
+    const todayStr = format(today, 'yyyy-MM-dd');
+    const oneMonthAgoStr = format(subMonths(today, 1), 'yyyy-MM-dd');
+    const ytdDateStr = format(startOfYear(today), 'yyyy-MM-dd');
+    const lastPoint = historyData[historyData.length - 1];
 
-    const oneMonthAgo = new Date();
-    oneMonthAgo.setMonth(today.getMonth() - 1);
-    const ytdDate = new Date(today.getFullYear(), 0, 1); // Jan 1st
+    const series =
+      liveValues || totalValueUSD > 0
+        ? appendLivePointToHistory(historyData, {
+            date: todayStr,
+            valueUSD: liveValues?.valueUSD ?? totalValueUSD,
+            valueMXN: liveValues?.valueMXN ?? totalValueUSD * usdMxnRate,
+            investedUSD: frozenInvestedUSD ?? lastPoint.investedUSD,
+            investedMXN: frozenInvestedMXN ?? lastPoint.investedMXN,
+          })
+        : historyData;
 
     return {
       monthlyReturn:
-        calculateTimeWeightedReturn(historyData, formatYMD(oneMonthAgo), currency) * 100,
+        calculateTimeWeightedReturn(series, oneMonthAgoStr, currency) * 100,
       ytdReturn:
-        calculateTimeWeightedReturn(historyData, formatYMD(ytdDate), currency) * 100,
+        calculateTimeWeightedReturn(series, ytdDateStr, currency) * 100,
     };
-  }, [historyData, currency]);
+  }, [
+    historyData,
+    currency,
+    liveValues,
+    totalValueUSD,
+    usdMxnRate,
+    frozenInvestedUSD,
+    frozenInvestedMXN,
+  ]);
 
   return {
     exchangeRate,

@@ -73,6 +73,8 @@ interface PortfolioManagementTableProps {
   /** Total del header (mismo valor que muestra PortfolioHeaderStats). */
   totalValue: number;
   exchangeRate: number;
+  /** Moneda seleccionada para mostrar costo y G/P con efecto cambiario real. */
+  currency?: 'USD' | 'MXN';
   /** Monto de aporte del modo "Aportar Dinero" (estado del Dashboard). */
   depositAmount: string;
   onDepositAmountChange: (value: string) => void;
@@ -94,6 +96,7 @@ export default function PortfolioManagementTable({
   availableTickers,
   totalValue,
   exchangeRate = 1,
+  currency = 'USD',
   depositAmount,
   onDepositAmountChange,
   tickerHistory,
@@ -238,18 +241,19 @@ export default function PortfolioManagementTable({
       const valueBaseUSD = position?.marketValueUSD || 0;
       const displayValue = valueBaseUSD * exchangeRate;
       const quantity = position?.quantity || 0;
-      // Costo y precio en la moneda seleccionada (base USD del hook).
-      const displayCost =
-        quantity > 0
-          ? ((position?.totalInvestedUSD || 0) * exchangeRate) / quantity
-          : 0;
+      const isMxn = currency === 'MXN';
+      // Costo y G/P en la moneda seleccionada usando tipo de cambio histórico.
+      const displayInvested = isMxn
+        ? (position?.totalInvestedMXN ??
+          (position?.totalInvestedUSD || 0) * exchangeRate)
+        : position?.totalInvestedUSD || 0;
+      const displayCost = quantity > 0 ? displayInvested / quantity : 0;
       const displayPrice =
         quantity > 0 ? (valueBaseUSD * exchangeRate) / quantity : 0;
-      const plDisplay = (position?.plUSD || 0) * exchangeRate;
-      const plPct =
-        position && position.totalInvestedUSD > 0
-          ? (position.plUSD / position.totalInvestedUSD) * 100
-          : 0;
+      const plDisplay = isMxn
+        ? (position?.plMXN ?? (position?.plUSD || 0) * exchangeRate)
+        : position?.plUSD || 0;
+      const plPct = displayInvested > 0 ? (plDisplay / displayInvested) * 100 : 0;
       const strategySuggestion = strategySuggestions.find((s) => s.ticker === ticker);
       const depositProposal = depositProposals.find((p) => p.ticker === ticker);
       const rebalanceProposal = rebalanceProposals.find((p) => p.ticker === ticker);

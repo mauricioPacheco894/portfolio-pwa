@@ -34,15 +34,28 @@ export async function GET(
       .maybeSingle();
     const fallbackRate = rateData?.price || 20.0;
 
+    const mxDate = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Mexico_City',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+    const period1 = new Date(`${mxDate}T00:00:00-06:00`);
+    const isValidQuote = <T extends { date: Date; close: number | null }>(
+      q: T,
+    ): q is T & { close: number } =>
+      q.date instanceof Date &&
+      Number.isFinite(q.date.getTime()) &&
+      q.close != null &&
+      Number.isFinite(q.close);
+
     // Fetch intraday USDMXN=X
-    let usdMxnQuotes: { date: Date, close: number }[] = [];
-    const period1 = new Date();
-    period1.setHours(0, 0, 0, 0);
+    let usdMxnQuotes: { date: Date; close: number }[] = [];
 
     try {
       const res = await yahooFinance.chart('USDMXN=X', { period1, interval: '15m' });
-      usdMxnQuotes = res.quotes.map(q => ({ date: q.date, close: q.close || fallbackRate }));
-    } catch (e) {
+      usdMxnQuotes = res.quotes.filter(isValidQuote).map(q => ({ date: q.date, close: q.close }));
+    } catch {
       console.error('Failed to fetch intraday USDMXN=X, using fallback');
     }
 
@@ -63,7 +76,7 @@ export async function GET(
     };
 
     // 3. Fetch intraday data for all active tickers
-    const tickerQuotes = new Map<string, { date: Date, close: number }[]>();
+    const tickerQuotes = new Map<string, { date: Date; close: number }[]>();
     const allTimestamps = new Set<number>();
 
     await Promise.all(
@@ -71,8 +84,8 @@ export async function GET(
         try {
           const res = await yahooFinance.chart(pos.ticker, { period1, interval: '15m' });
           const quotes = res.quotes
-            .filter(q => q.close !== null)
-            .map(q => ({ date: q.date, close: q.close! }));
+            .filter(isValidQuote)
+            .map(q => ({ date: q.date, close: q.close }));
           tickerQuotes.set(pos.ticker, quotes);
           quotes.forEach(q => allTimestamps.add(q.date.getTime()));
         } catch (e) {
@@ -89,9 +102,6 @@ export async function GET(
     }
 
     const sortedTimestamps = Array.from(allTimestamps).sort((a, b) => a - b);
-    
-    let totalInvestedUSD = 0;
-    let totalInvestedMXN = 0;
 
     const dataPoints = sortedTimestamps.map(ts => {
       let valueUSD = 0;
